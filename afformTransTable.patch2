@@ -1,0 +1,214 @@
+diff --git a/CRM/Core/BAO/TranslationSource.php b/CRM/Core/BAO/TranslationSource.php
+index 591da20a84..329f2785d8 100644
+--- a/CRM/Core/BAO/TranslationSource.php
++++ b/CRM/Core/BAO/TranslationSource.php
+@@ -69,7 +69,6 @@ class CRM_Core_BAO_TranslationSource extends CRM_Core_DAO_TranslationSource impl
+    */
+   public static function getTranslationSources($language) {
+     $sources = [];
+-    // FIXME: filter by lang
+     $sql = "
+ SELECT source, string
+ FROM civicrm_translation t 
+diff --git a/CRM/Utils/JS.php b/CRM/Utils/JS.php
+index 78baff98f6..74ab5ea54c 100644
+--- a/CRM/Utils/JS.php
++++ b/CRM/Utils/JS.php
+@@ -52,7 +52,7 @@ class CRM_Utils_JS {
+    * Get Afform content selectors
+    */
+   public static function getContentSelectors() {
+-    return ['p.af-text', 'div.af-markup', 'button'];
++    return ['.af-title', 'p.af-text', 'div.af-markup', 'button'];
+   }
+ 
+   /**
+@@ -66,15 +66,9 @@ class CRM_Utils_JS {
+    * Get Afform Sub-attribute selectors
+    */
+   public static function getDefnSelectors() {
+-    return ['label', 'help_pre', 'help_post', 'input_attrs', 'options'];
++    return ['label', 'help_pre', 'help_post', 'input_attrs.placeholder', 'options.*.label'];
+   }
+ 
+-  /**
+-   * Get Afform input attributes
+-   */
+-  public static function getInputAttributeSelectors() {
+-     return ['label', 'placeholder'];
+-  }
+   /**
+    * Identify duplicate, adjacent, identical closures and consolidate them.
+    *
+diff --git a/ext/afform/core/Civi/Afform/Translator.php b/ext/afform/core/Civi/Afform/Translator.php
+index db71be24b2..215509df28 100644
+--- a/ext/afform/core/Civi/Afform/Translator.php
++++ b/ext/afform/core/Civi/Afform/Translator.php
+@@ -41,14 +41,27 @@ class Translator extends AutoService implements EventSubscriberInterface {
+           $contentSelectors = \CRM_Utils_JS::getContentSelectors();
+           $contentSelectors = implode(',', $contentSelectors);
+           $doc->find($contentSelectors)->each(
+-            function (\DOMElement $item) use ($contentSelectors) {
++            function (\DOMElement $item) {
+               $markup = '';
+               foreach ($item->childNodes as $child) {
+-                $markup .= $child->ownerDocument->saveXML($child);
++                if ($child->nodeType === XML_TEXT_NODE) {
++                  $markup .= trim($child->textContent);
++                } elseif ($child->nodeType === XML_ELEMENT_NODE) {
++                  $markup .= $child->ownerDocument->saveXML($child);
++                }
+               }
+               $markup = trim($markup);
+               if (!empty($markup)) {
+-                $item->replaceWith(_ts($markup));
++                $tsMarkup = html_entity_decode(ts(htmlentities(_ts($markup))));
++
++                // FIXME: is there a simpler way to replace existing content
++                // Clear existing children
++                while ($item->hasChildNodes()) {
++                  $item->removeChild($item->firstChild);
++                }
++                $fragment = $item->ownerDocument->createDocumentFragment();
++                $fragment->appendXML($tsMarkup);
++                $item->appendChild($fragment);
+               }
+             }
+           );
+@@ -65,22 +78,11 @@ class Translator extends AutoService implements EventSubscriberInterface {
+ 
+           // Translate Defn values.
+           $defnSelectors = \CRM_Utils_JS::getDefnSelectors();
+-          $inputSelectors = \CRM_Utils_JS::getInputAttributeSelectors();
+           $doc->find('af-field[defn]')->each(
+-            function (\DOMElement $item) use ($defnSelectors, $inputSelectors) {
++            function (\DOMElement $item) use ($defnSelectors) {
+               $defn = \CRM_Utils_JS::decode($item->getAttribute('defn'), 1);
+-              // $item->setAttribute('debug', gettype($defn));
+-              foreach ($defnSelectors as $attribute) {
+-                if (isset($defn[$attribute])) {
+-                  if (is_array($defn[$attribute])) {
+-                    foreach ($defn[$attribute] as $input) {
+-                      $this->translateItemArray($input, $inputSelectors);
+-                    }
+-                  }
+-                  else {
+-                    $this->translateItemArray($defn[$attribute], $inputSelectors);
+-                  }
+-                }
++              foreach ($defnSelectors as $selector) {
++                $this->defnLookupTranslate($defn, $selector);
+               }
+               $item->setAttribute('defn', \CRM_Utils_JS::encode($defn));
+             }
+@@ -98,12 +100,28 @@ class Translator extends AutoService implements EventSubscriberInterface {
+   }
+ 
+   /**
+-   * Helper to translate subattributes.
++   * Helper to translate defn data recursively
+    */
+-  public function translateItemArray(&$item, $selectors) {
+-    foreach ($selectors as $selector) {
+-      if (isset($item[$selector])) {
+-        $item[$selector] = _ts($item[$selector]);
++  public function defnLookupTranslate(&$defn, $selector) {
++    $subsels = explode('.', $selector);
++    if (count($subsels) == 1) {
++      if (isset($defn[$selector]) && !is_array($defn[$selector])) {
++        $defn[$selector] = _ts($defn[$selector]);
++      }
++    }
++    elseif (count($subsels) > 1) {
++      // go deeper in the defn array
++      $parentSel = $subsels[0];
++      unset($subsels[0]);
++      // we use '*' to indicate that this is an array of objects so we can loop on the array
++      if (isset($subsels[1]) && $subsels[1] == '*') {
++        unset($subsels[1]);
++        foreach ($defn[$parentSel] as &$subDefn) {
++          $this->defnLookupTranslate($subDefn, implode('.', $subsels));
++        }
++      }
++      elseif (isset($defn[$parentSel])) {
++        $this->defnLookupTranslate($defn[$parentSel], implode('.', $subsels));
+       }
+     }
+   }
+diff --git a/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php b/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php
+index 8b0684ccdd..e1a33acc11 100644
+--- a/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php
++++ b/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php
+@@ -132,29 +132,18 @@ trait AfformSaveTrait {
+       });
+     }
+ 
+-    // Get sub-attributes to be translated.
++
++
++    // Get Defn values to be translated.
+     $defnSelectors = \CRM_Utils_JS::getDefnSelectors();
+-    $inputSelectors = \CRM_Utils_JS::getInputAttributeSelectors();
+-    $doc->find('af-field[defn]')->each(function (\DOMElement $item) use ($defnSelectors, $inputSelectors) {
+-      $defn = \CRM_Utils_JS::decode($item->getAttribute('defn'));
+-      // Check Defn Selectors.
+-      foreach ($defnSelectors as $attribute) {
+-        if (isset($defn[$attribute]) && is_array($defn[$attribute])) {
+-          $input = $defn[$attribute];
+-          if (is_array($input)) {
+-            foreach ($input as $item) {
+-              $this->processTranslatableArray($inputSelectors, $item);
+-            }
+-          }
+-          else {
+-            $this->processTranslatableArray($inputSelectors, $input);
+-          }
+-        }
+-        else {
+-          $this->saveTranslatableString($defn[$attribute]);
++    $doc->find('af-field[defn]')->each(
++      function (\DOMElement $item) use ($defnSelectors) {
++        $defn = \CRM_Utils_JS::decode($item->getAttribute('defn'), 1);
++        foreach ($defnSelectors as $selector) {
++          $this->defnLookupTranslate($defn, $selector);
+         }
+       }
+-    });
++    );
+ 
+     // Save the form strings.
+     if (!empty($this->stringTranslations)) {
+@@ -177,12 +166,28 @@ trait AfformSaveTrait {
+   }
+ 
+   /**
+-   * Process array of selectors.
++   * Helper to find defn data recursively
+    */
+-  protected function processTranslatableArray($selectors, $item) {
+-    foreach ($selectors as $selector) {
+-      if (isset($item[$selector])) {
+-        $this->saveTranslatableString($item[$selector]);
++  protected function defnLookupTranslate(&$defn, $selector) {
++    $subsels = explode('.', $selector);
++    if (count($subsels) == 1) {
++      if (isset($defn[$selector]) && !is_array($defn[$selector])) {
++        $this->saveTranslatableString($defn[$selector]);
++      }
++    }
++    elseif (count($subsels) > 1) {
++      // go deeper in the defn array
++      $parentSel = $subsels[0];
++      unset($subsels[0]);
++      // we use '*' to indicate that this is an array of objects so we can loop on the array
++      if (isset($subsels[1]) && $subsels[1] == '*') {
++        unset($subsels[1]);
++        foreach ($defn[$parentSel] as &$subDefn) {
++          $this->defnLookupTranslate($subDefn, implode('.', $subsels));
++        }
++      }
++      elseif (isset($defn[$parentSel])) {
++        $this->defnLookupTranslate($defn[$parentSel], implode('.', $subsels));
+       }
+     }
+   }

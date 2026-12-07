@@ -1,0 +1,312 @@
+diff --git a/CRM/Admin/Form/Setting/Localization.php b/CRM/Admin/Form/Setting/Localization.php
+index 166f642558..659ba929b8 100644
+--- a/CRM/Admin/Form/Setting/Localization.php
++++ b/CRM/Admin/Form/Setting/Localization.php
+@@ -71,6 +71,8 @@ class CRM_Admin_Form_Setting_Localization extends CRM_Admin_Form_Generic {
+         'weight' => 11,
+       ];
+ 
++//      $this->addYesNo('force_translation_source_locale', ts('Force content in the default language'));
++
+       // add the ability to return to single language
+       $warning = ts('This will make your CiviCRM installation a single-language one again. THIS WILL DELETE ALL DATA RELATED TO LANGUAGES OTHER THAN THE DEFAULT ONE SELECTED ABOVE (and only that language will be preserved).');
+       $warning = json_encode($warning);
+diff --git a/Civi/I18n/TranslationAfformProvider.php b/Civi/I18n/TranslationAfformProvider.php
+index 584a1d62d3..12d01cd3f7 100644
+--- a/Civi/I18n/TranslationAfformProvider.php
++++ b/Civi/I18n/TranslationAfformProvider.php
+@@ -42,7 +42,15 @@ class TranslationAfformProvider extends AutoService implements EventSubscriberIn
+     }
+ 
+     $languages = \CRM_Core_I18n::languages();
+-    foreach (\CRM_Core_I18n::getMultilingual() as $index => $langCode) {
++    $locales = \CRM_Core_I18n::getMultilingual();
++
++    // if forcing translation source, we don't want to offer the translation to default locale
++    $force_translation_source_locale = \Civi::settings()->get('force_translation_source_locale') ?? TRUE;
++    if ($force_translation_source_locale) {
++      $defaultLocale = \Civi::settings()->get('lcMessages');
++      $locales = array_diff($locales, [$defaultLocale]);
++    }
++    foreach ($locales as $index => $langCode) {
+       $name = 'afsearchTranslation' . $langCode;
+       $afforms[$name] = [
+         'name' => $name,
+diff --git a/ext/afform/admin/Civi/AfformAdmin/AfformAdminMeta.php b/ext/afform/admin/Civi/AfformAdmin/AfformAdminMeta.php
+index 7c5fc0e1a2..23db823394 100644
+--- a/ext/afform/admin/Civi/AfformAdmin/AfformAdminMeta.php
++++ b/ext/afform/admin/Civi/AfformAdmin/AfformAdminMeta.php
+@@ -36,6 +36,7 @@ class AfformAdminMeta {
+     foreach ($afformTypes as $index => $type) {
+       $afformTypes[$index]['plural'] = $plurals[$type['name']] ?? \CRM_Utils_String::pluralize($type['label']);
+     }
++
+     return [
+       'afform_type' => $afformTypes,
+       'afform_placement' => $afformPlacement,
+@@ -44,6 +45,7 @@ class AfformAdminMeta {
+       'afform_tags' => $afformTags,
+       'search_operators' => \Civi\Afform\Utils::getSearchOperators(),
+       'confirmation_types' => self::getConfirmationTypes(),
++      'locales' => self::getLocales(),
+     ];
+   }
+ 
+@@ -401,4 +403,25 @@ class AfformAdminMeta {
+     return $entityFilterOptions;
+   }
+ 
++  private static function getLocales(): array {
++    $options = NULL;
++    if (\CRM_Core_I18n::isMultiLingual()) {
++      $languages = \CRM_Core_I18n::languages();
++      $locales = \CRM_Core_I18n::getMultilingual();
++
++      if (\Civi::settings()->get('force_translation_source_locale') ?? TRUE) {
++        $defaultLocale = \Civi::settings()->get('lcMessages');
++        $locales = [$defaultLocale];
++      }
++
++      foreach ($locales as $index => $locale) {
++        $options[] = [
++          'id' => $locale,
++          'text' => $languages[$locale],
++        ];
++      }
++    }
++    return $options;
++  }
++
+ }
+diff --git a/ext/afform/admin/Civi/Api4/Action/Afform/LoadAdminData.php b/ext/afform/admin/Civi/Api4/Action/Afform/LoadAdminData.php
+index 49ed3274dd..7f3a1f000b 100644
+--- a/ext/afform/admin/Civi/Api4/Action/Afform/LoadAdminData.php
++++ b/ext/afform/admin/Civi/Api4/Action/Afform/LoadAdminData.php
+@@ -38,9 +38,14 @@ class LoadAdminData extends \Civi\Api4\Generic\AbstractAction {
+     $entities = [];
+     $newForm = empty($this->definition['name']);
+ 
++
++
+     if (!$newForm) {
+       // Load existing afform if name provided
+       $info['definition'] = $this->loadForm($this->definition['name']);
++      if ($locale = $info['definition']['locale'][0] ?? FALSE) {
++        \CRM_Core_I18n::singleton()->setLocale($locale);
++      }
+     }
+     else {
+       // Create new blank afform
+@@ -81,6 +86,28 @@ class LoadAdminData extends \Civi\Api4\Generic\AbstractAction {
+           ];
+           break;
+       }
++
++    }
++
++    if (\CRM_Core_I18n::isMultiLingual()) {
++      $locale = $info['definition']['locale'][0] ?? FALSE;
++
++      // set a sensible default locale
++      if (!$locale) {
++        if (\Civi::settings()->get('force_translation_source_locale') ?? TRUE) {
++          // default locale
++          $locale = \Civi::settings()->get('lcMessages');
++        } else {
++          // current locale
++          $locale = \CRM_Core_I18n::getLocale();
++        }
++        $info['definition']['locale'] = [$locale];
++      }
++
++      // force the locale to ensure that all the labels are in the afform defined locale
++      if ($locale != \CRM_Core_I18n::getLocale()) {
++        \CRM_Core_I18n::singleton()->setLocale($locale);
++      }
+     }
+ 
+     $getFieldsMode = 'create';
+diff --git a/ext/afform/admin/ang/afGuiEditor/config-form.html b/ext/afform/admin/ang/afGuiEditor/config-form.html
+index c229893c9a..b8a4eee78e 100644
+--- a/ext/afform/admin/ang/afGuiEditor/config-form.html
++++ b/ext/afform/admin/ang/afGuiEditor/config-form.html
+@@ -8,6 +8,16 @@
+     <input ng-model="editor.afform.title" class="form-control" id="af_config_form_title" required title="{{:: ts('Required') }}" ng-model-options="editor.debounceMode" >
+   </div>
+ 
++  <div class="form-group" ng-if="editor.meta.locales">
++    <label for="afform_locale">
++      {{:: ts('Locale') }} <span class="crm-marker">*</span>
++    </label>
++    <input ng-list crm-ui-select="{multiple: false, data: editor.meta.locales}" class="form-control" id="afform_locale" ng-model="editor.afform.locale">
++    <p class="help-block">
++      {{:: ts('Any custom text (label, placeholder, help...) is assumed to be in this locale. You can then translate them using Administer -> Localization -> Translations to ...') }}
++    </p>
++  </div>
++
+   <div class="form-group">
+     <label for="af_config_form_description">
+       {{:: ts('Description') }}
+diff --git a/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.component.js b/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.component.js
+index 042fca2597..6560480e6e 100644
+--- a/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.component.js
++++ b/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.component.js
+@@ -116,6 +116,7 @@
+         }
+         defn = defn || {
+           label: ts('Untitled'),
++          //tsLabel: false,
+           required: false
+         };
+         if (_.isEmpty(defn.input_attrs)) {
+@@ -434,6 +435,10 @@
+ 
+       // Getter/setter callback
+       function getSet(propName, val) {
++        /*if (ctrl.node.defn && propName == 'label') {
++          // [SV] TODO: get the translated value
++          ctrl.node.defn.tsLabel = CRM.ts()(val);
++        }*/
+         if (arguments.length > 1) {
+           const path = propName.split('.'),
+             item = path.pop(),
+diff --git a/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.html b/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.html
+index 47d582a849..210d01e007 100644
+--- a/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.html
++++ b/ext/afform/admin/ang/afGuiEditor/elements/afGuiField.html
+@@ -12,7 +12,8 @@
+     </div>
+   </div>
+   <label ng-style="{visibility: $ctrl.node.defn.label === false || ($ctrl.getDefn().input_type === 'CheckBox' && $ctrl.getDefn().data_type === 'Boolean') ? 'hidden' : 'visible'}" ng-class="{'af-gui-field-required': getProp('required')}" class="af-gui-node-title">
+-    <span crm-ui-editable ng-model="getSet('label')" ng-model-options="{getterSetter: true}" default-value="$ctrl.getDefn().label">{{ getProp('label') }}</span>
++    <span ng-if="!$ctrl.node.defn.tsLabel" crm-ui-editable ng-model="getSet('label')" ng-model-options="{getterSetter: true}" default-value="$ctrl.getDefn().label">{{ getProp('label') }}</span>
++    <span ng-if="$ctrl.node.defn.tsLabel">{{ $ctrl.node.defn.tsLabel }}</span>
+   </label>
+   <div class="af-gui-field-help" ng-if="propIsset('help_pre')">
+     <span crm-ui-editable ng-model="getSet('help_pre')" ng-model-options="{getterSetter: true}" default-value="$ctrl.getDefn().help_pre">{{ getProp('help_pre') }}</span>
+diff --git a/ext/afform/core/CRM/Afform/AfformScanner.php b/ext/afform/core/CRM/Afform/AfformScanner.php
+index df6724c253..1f087c8079 100644
+--- a/ext/afform/core/CRM/Afform/AfformScanner.php
++++ b/ext/afform/core/CRM/Afform/AfformScanner.php
+@@ -202,6 +202,7 @@ class CRM_Afform_AfformScanner extends \Civi\Core\Service\AutoService {
+     elseif (!$defn) {
+       return NULL;
+     }
++
+     $defn['name'] = $name;
+     $defn['modified_date'] = date('Y-m-d H:i:s', $mtime);
+     return $defn;
+diff --git a/ext/afform/core/Civi/Api4/Afform.php b/ext/afform/core/Civi/Api4/Afform.php
+index 394f6dda6b..2eee50e107 100644
+--- a/ext/afform/core/Civi/Api4/Afform.php
++++ b/ext/afform/core/Civi/Api4/Afform.php
+@@ -321,6 +321,13 @@ class Afform extends Generic\AbstractEntity {
+           'readonly' => TRUE,
+           'required' => FALSE,
+         ],
++        [
++          'name' => 'locale',
++          'title' => ts('Locale'),
++          'data_type' => 'String',
++          'input_type' => 'Select',
++          'required' => \CRM_Core_I18n::isMultiLingual(),
++        ],
+       ];
+       // Calculated fields returned by get action
+       if ($self->getAction() === 'get') {
+diff --git a/ext/afform/core/ang/af/afForm.component.js b/ext/afform/core/ang/af/afForm.component.js
+index 1b182ab3f4..82d3170fbd 100644
+--- a/ext/afform/core/ang/af/afForm.component.js
++++ b/ext/afform/core/ang/af/afForm.component.js
+@@ -374,6 +374,12 @@
+         CRM.alert(errorMsg, ts('Sorry'), 'error');
+       }
+ 
++this.refreshCache = function() {
++console.log('cache cleared');
++  CRM.alert('cache cleared', 'cache cleared2', 'info');
++}
++
++
+       this.submit = function () {
+         // validate required fields on the form
+         if (!ctrl.ngForm.$valid || !validateFileFields()) {
+diff --git a/ext/afform/core/ang/afformStandalone.js b/ext/afform/core/ang/afformStandalone.js
+index 6d595fd426..2156ee69b2 100644
+--- a/ext/afform/core/ang/afformStandalone.js
++++ b/ext/afform/core/ang/afformStandalone.js
+@@ -4,6 +4,15 @@
+ 
+     .controller('AfformStandalonePageCtrl', function($scope) {
+       $scope.afformTitle = '';
++
++console.log('are we there yet');
++
++      $scope.toto = 'scope toto';
++      $scope.refreshCache = function() {
++        console.log('cache cleared');
++        CRM.alert('cache cleared', '', 'info');
++      }
++
+     });
+ 
+ })(angular, CRM.$, CRM._);
+diff --git a/managed/translation/SavedSearch_Translation.mgd.php b/managed/translation/SavedSearch_Translation.mgd.php
+index cec2fcadf7..345f2491b5 100644
+--- a/managed/translation/SavedSearch_Translation.mgd.php
++++ b/managed/translation/SavedSearch_Translation.mgd.php
+@@ -4,9 +4,18 @@ if (!\CRM_Core_I18n::isMultilingual()) {
+ }
+ $items = [];
+ 
++
+ $languages = \CRM_Core_I18n::languages();
++$locales = \CRM_Core_I18n::getMultilingual();
++
++// if forcing translation source, we don't want to offer the translation to default locale
++$force_translation_source_locale = \Civi::settings()->get('force_translation_source_locale') ?? TRUE;
++if ($force_translation_source_locale) {
++  $defaultLocale = \Civi::settings()->get('lcMessages');
++  $locales = array_diff($locales, [$defaultLocale]);
++}
+ 
+-foreach (\CRM_Core_I18n::getMultilingual() as $index => $langCode) {
++foreach ($locales as $index => $langCode) {
+   $items[] = [
+     'name' => "SavedSearch_Translation_$langCode",
+     'entity' => 'SavedSearch',
+diff --git a/settings/Localization.setting.php b/settings/Localization.setting.php
+index 89ba6efc8e..ca31391618 100644
+--- a/settings/Localization.setting.php
++++ b/settings/Localization.setting.php
+@@ -596,4 +596,19 @@ return [
+     ],
+     'settings_pages' => ['localization' => ['section' => 'address', 'weight' => 40]],
+   ],
++  'force_translation_source_locale' => [
++    'group_name' => 'Localization Preferences',
++    'group' => 'localization',
++    'name' => 'force_translation_source_locale',
++    'type' => 'Boolean',
++    'quick_form_type' => 'YesNo',
++    'default' => '1',
++    'add' => '6.8',
++    'title' => ts('Force translation from default language'),
++    'is_domain' => 1,
++    'is_contact' => 0,
++    'help_text' => NULL,
++    'description' => ts('If Yes, content will be assumed to be in the default locale and translation will be only possible from default to other locales. Otherwise, user will be able to choose the base locale for each content.'),
++    'settings_pages' => ['localization' => ['section' => 'language', 'weight' => 45]],
++  ],
+ ];
+diff --git a/templates/Civi/I18n/afsearchTranslations.tpl b/templates/Civi/I18n/afsearchTranslations.tpl
+index 984682ab3d..2e85bb52ea 100644
+--- a/templates/Civi/I18n/afsearchTranslations.tpl
++++ b/templates/Civi/I18n/afsearchTranslations.tpl
+@@ -1,5 +1,6 @@
+ {* Template used by Civi/I18n/TranslationAfformProvider.php *}
+ <div af-fieldset="">
++  <button class="af-button btn btn-primary" crm-icon="fa-refresh" ng-click="AfformStandalonePageCtrl.refreshCache()">Refresh cache</button>
+   {literal}<af-field name="source,TranslationSource_Translation_entity_id_01.string" defn="{required: false, input_attrs: {placeholder: '\ud83d\udd0d  {/literal}{ts}Search{/ts}{literal}'}, input_type: 'Text', label: false}" />{/literal}
+   <crm-search-display-table search-name="Translations_{$langCode}" display-name="Translations_Table_{$langCode}"></crm-search-display-table>
+ </div>

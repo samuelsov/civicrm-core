@@ -1,0 +1,379 @@
+diff --git a/CRM/Core/BAO/TranslationSource.php b/CRM/Core/BAO/TranslationSource.php
+index 1afc3d24e8..92e3600dd2 100644
+--- a/CRM/Core/BAO/TranslationSource.php
++++ b/CRM/Core/BAO/TranslationSource.php
+@@ -51,17 +51,6 @@ class CRM_Core_BAO_TranslationSource extends CRM_Core_DAO_TranslationSource impl
+     return Civi::$statics[__CLASS__]['allFields'];
+   }
+ 
+-  /**
+-   * Mark these fields as translatable.
+-   *
+-   * @todo move this definition to the metadata.
+-   *
+-   * @see CRM_Utils_Hook::translateFields
+-   */
+-  public static function hook_civicrm_translateFields(&$fields) {
+-    $fields['civicrm_translation_source']['source'] = TRUE;
+-  }
+-
+   /**
+    * Get all the translations sources replacement
+    */
+@@ -70,7 +59,7 @@ class CRM_Core_BAO_TranslationSource extends CRM_Core_DAO_TranslationSource impl
+     $sql = "
+ SELECT source, string
+ FROM civicrm_translation t
+-  INNER JOIN civicrm_translation_source ts ON t.entity_table = 'civicrm_translation_source' AND t.entity_field = 'source' AND t.entity_id = ts.id
++  INNER JOIN civicrm_translation_source ts ON t.entity_table = 'civicrm_translation_source' AND t.source_key = ts.source_key
+ WHERE t.language = %1 AND t.status_id = 1";
+     $dao = CRM_Core_DAO::executeQuery($sql, [1 => [$language, 'String']], TRUE, NULL, FALSE, FALSE);
+     // These columns seem to be like 'civicrm_contact.first_name'... stored with HTML entities...
+@@ -83,4 +72,23 @@ WHERE t.language = %1 AND t.status_id = 1";
+     return $sources;
+   }
+ 
++  /**
++   * Create String Unique Identifier (GUID)
++   * string $original
++   * @return $guid
++   */
++  public static function createGuid(string $original): string {
++    $raw = mb_strtolower($original);
++    $raw = preg_replace(';\</?(b|i|strong|em)\>;', '', $raw);
++    $raw = preg_replace('/\s+/', ' ', $raw);
++    $raw = trim($raw);
++
++    // We want it to be short, which md5 does. We're not really security-sensitive about collisions.
++    // Hostile translators can easily screw with you regardless -- a manufactured collision is the least of it.
++
++    // $digest = hash_hmac('md5', $raw, 'FIXME_SECRET_VALUE', TRUE); // Strongly prevent collisions (yay) but hinder staging<=>prod (ugh)
++    $digest = hash('md5', $raw, TRUE);
++
++    return CRM_Utils_String::base64UrlEncode($digest);
++  }
+ }
+diff --git a/CRM/Upgrade/Incremental/schema/6.4.alpha1.TranslationSource.entityType.php b/CRM/Upgrade/Incremental/schema/6.4.alpha1.TranslationSource.entityType.php
+index a56be71528..26aec9b3f0 100644
+--- a/CRM/Upgrade/Incremental/schema/6.4.alpha1.TranslationSource.entityType.php
++++ b/CRM/Upgrade/Incremental/schema/6.4.alpha1.TranslationSource.entityType.php
+@@ -22,6 +22,47 @@ return [
+       'primary_key' => TRUE,
+       'auto_increment' => TRUE,
+     ],
++    'entity' => [
++      'title' => ts('Translated Entity'),
++      'sql_type' => 'varchar(64)',
++      'input_type' => 'Select',
++      'required' => TRUE,
++      'description' => ts('Table where referenced item is stored'),
++      'add' => '6.4.alpha1',
++      /*'pseudoconstant' => [
++        'callback' => ['CRM_Core_BAO_Translation', 'getEntityTables'],
++      ],*/
++    ],
++    'entity_field' => [
++      'title' => ts('Translated Field'),
++      'sql_type' => 'varchar(64)',
++      'input_type' => 'Select',
++      'required' => FALSE,
++      'description' => ts('Field where referenced item is stored'),
++      'add' => '6.4.alpha1',
++      'pseudoconstant' => [
++        'callback' => ['CRM_Core_BAO_Translation', 'getEntityFields'],
++      ],
++    ],
++    'entity_id' => [
++      'title' => ts('Translated Entity ID'),
++      'sql_type' => 'int',
++      'input_type' => 'EntityRef',
++      'required' => FALSE,
++      'description' => ts('ID of the relevant entity.'),
++      'add' => '6.4.alpha1',
++      'entity_reference' => [
++        'dynamic_entity' => 'entity_table',
++        'key' => 'id',
++      ],
++    ],
++    'context_key' => [
++      'title' => ts('Context Key'),
++      'sql_type' => 'char(22)',
++      'required' => TRUE,
++      'description' => ts('FIXME'),
++      'add' => '6.4.alpha1',
++    ],
+     'source' => [
+       'title' => ts('Source Text'),
+       'sql_type' => 'longtext',
+@@ -30,5 +71,13 @@ return [
+       'description' => ts('Source text for referencing translations'),
+       'add' => '6.4.alpha1',
+     ],
++    'source_key' => [
++      'title' => ts('Source Key'),
++      'sql_type' => 'char(22)',
++      'input_type' => 'Text',
++      'required' => TRUE,
++      'description' => ts('FIXME'),
++      'add' => '6.4.alpha1',
++    ],
+   ],
+ ];
+diff --git a/CRM/Utils/JS.php b/CRM/Utils/JS.php
+index 74ab5ea54c..19509a54c3 100644
+--- a/CRM/Utils/JS.php
++++ b/CRM/Utils/JS.php
+@@ -59,7 +59,7 @@ class CRM_Utils_JS {
+    * Get Afform Attribute selectors
+    */
+   public static function getAttributeSelectors() {
+-    return ['af-title', 'af-copy', 'af-repeat'];
++    return ['af-title', 'af-copy', 'af-repeat', 'title'];
+   }
+ 
+   /**
+diff --git a/ext/afform/core/Civi/Afform/StringVisitor.php b/ext/afform/core/Civi/Afform/StringVisitor.php
+index 4a1e16bb61..71f9295571 100644
+--- a/ext/afform/core/Civi/Afform/StringVisitor.php
++++ b/ext/afform/core/Civi/Afform/StringVisitor.php
+@@ -45,7 +45,7 @@ class StringVisitor {
+    * @throws \CRM_Core_Exception
+    */
+   public function visit(array &$form, $doc, $callback) {
+-    if (isset($form['title'])) {
++    if (!empty($form['title'])) {
+       $form['title'] = $callback($form['title']);
+     }
+ 
+@@ -83,7 +83,7 @@ class StringVisitor {
+     $defnSelectors = \CRM_Utils_JS::getDefnSelectors();
+     $doc->find('af-field[defn]')->each(
+       function (\DOMElement $item) use ($defnSelectors, $callback) {
+-        $defn = \CRM_Utils_JS::decode($item->getAttribute('defn'), 1);
++        $defn = \CRM_Utils_JS::decode($item->getAttribute('defn'));
+         foreach ($defnSelectors as $selector) {
+           $this->defnLookupTranslate($defn, $selector, $callback);
+         }
+diff --git a/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php b/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php
+index 2940a9dbe4..49a848cddf 100644
+--- a/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php
++++ b/ext/afform/core/Civi/Api4/Utils/AfformSaveTrait.php
+@@ -104,17 +104,19 @@ trait AfformSaveTrait {
+ 
+     // Save the form strings.
+     if (!empty($strings)) {
++      // Create context hash (for now we just record the entity)
++      $context_key = \CRM_Core_BAO_TranslationSource::createGuid(':::afform');
++
+       // Build the array for the table.
+       $records = [];
+       foreach ($strings as $value) {
+-        $records[] = ['source' => $value];
++        $source_key =  \CRM_Core_BAO_TranslationSource::createGuid($value);
++        $records[] = ['source' => $value, 'source_key' => $source_key, 'context_key' => $context_key, 'entity' => 'afform'];
+       }
+-
+       TranslationSource::save(FALSE)
+         ->setRecords($records)
+-        ->setMatch(['source'])
++        ->setMatch(['source_key'])
+         ->execute();
+     }
+   }
+-
+ }
+diff --git a/ext/civi_campaign/ang/afsearchCampaignDashboard.aff.html b/ext/civi_campaign/ang/afsearchCampaignDashboard.aff.html
+index 6f23b2ace1..662e38e9e4 100644
+--- a/ext/civi_campaign/ang/afsearchCampaignDashboard.aff.html
++++ b/ext/civi_campaign/ang/afsearchCampaignDashboard.aff.html
+@@ -1,29 +1,29 @@
+ <af-tabset>
+-  <af-tab title="{{:: ts('Campaigns') }}">
++  <af-tab title="Campaigns">
+     <div af-fieldset>
+       <fieldset class="af-container af-layout-inline">
+-        <af-field name="title,description" defn="{label: false, data_type: 'String', input_type: 'Text', name: 'title', input_attrs: {placeholder: ts('Filter by title/description')}}" />
+-        <af-field name="campaign_type_id" defn="{input_attrs: {multiple: true, placeholder: ts('Filter by type')}, label: false}" />
+-        <af-field name="status_id" defn="{input_attrs: {multiple: true, placeholder: ts('Filter by status')}, label: false}" />
++        <af-field name="title,description" defn="{label: false, data_type: 'String', input_type: 'Text', name: 'title', input_attrs: {placeholder: 'Filter by title/description'}}" />
++        <af-field name="campaign_type_id" defn="{input_attrs: {multiple: true, placeholder: 'Filter by type'}, label: false}" />
++        <af-field name="status_id" defn="{input_attrs: {multiple: true, placeholder: 'Filter by status'}, label: false}" />
+       </fieldset>
+       <crm-search-display-table search-name="Administer_Campaigns" display-name="Campaigns_Table" total-count="$parent.count"></crm-search-display-table>
+     </div>
+   </af-tab>
+-  <af-tab title="{{:: ts('Surveys') }}">
++  <af-tab title="Surveys">
+     <div af-fieldset>
+       <fieldset class="af-container af-layout-inline">
+-        <af-field name="title" defn="{label: false, input_attrs: {placeholder: ts('Filter by title')}}" />
+-        <af-field name="activity_type_id" defn="{input_attrs: {multiple: true, placeholder: ts('Filter by type')}, label: false}" />
+-        <af-field name="campaign_id" defn="{label: false, input_attrs: {placeholder: ts('Filter by campaign'), autoOpen: true}}" />
++        <af-field name="title" defn="{label: false, input_attrs: {placeholder: 'Filter by title'}}" />
++        <af-field name="activity_type_id" defn="{input_attrs: {multiple: true, placeholder: 'Filter by type'}, label: false}" />
++        <af-field name="campaign_id" defn="{label: false, input_attrs: {placeholder: 'Filter by campaign', autoOpen: true}}" />
+       </fieldset>
+       <crm-search-display-table search-name="Administer_Surveys" display-name="Surveys_Table" total-count="$parent.count"></crm-search-display-table>
+     </div>
+   </af-tab>
+-  <af-tab title="{{:: ts('Petitions') }}">
++  <af-tab title="Petitions">
+     <div af-fieldset>
+       <fieldset class="af-container af-layout-inline">
+-        <af-field name="title" defn="{label: false, input_attrs: {placeholder: ts('Filter by title')}}" />
+-        <af-field name="campaign_id" defn="{label: false, input_attrs: {placeholder: ts('Filter by campaign'), autoOpen: true}}" />
++        <af-field name="title" defn="{label: false, input_attrs: {placeholder: 'Filter by title'}}" />
++        <af-field name="campaign_id" defn="{label: false, input_attrs: {placeholder: 'Filter by campaign', autoOpen: true}}" />
+       </fieldset>
+       <crm-search-display-table search-name="Administer_Petitions" display-name="Petitions_Table" total-count="$parent.count"></crm-search-display-table>
+     </div>
+diff --git a/managed/translation/SavedSearch_Translation.mgd.php b/managed/translation/SavedSearch_Translation.mgd.php
+index 89a747e366..135682a149 100644
+--- a/managed/translation/SavedSearch_Translation.mgd.php
++++ b/managed/translation/SavedSearch_Translation.mgd.php
+@@ -39,24 +39,9 @@ foreach (\CRM_Core_I18n::getMultilingual() as $index => $langCode) {
+               'Translation AS TranslationSource_Translation_entity_id_01',
+               'LEFT',
+               [
+-                'id',
++                'TranslationSource_Translation_entity_id_01.source_key',
+                 '=',
+-                'TranslationSource_Translation_entity_id_01.entity_id',
+-              ],
+-              [
+-                'TranslationSource_Translation_entity_id_01.entity_table',
+-                '=',
+-                "'civicrm_translation_source'",
+-              ],
+-              [
+-                'TranslationSource_Translation_entity_id_01.entity_table:name',
+-                '=',
+-                '"civicrm_translation_source"',
+-              ],
+-              [
+-                'TranslationSource_Translation_entity_id_01.entity_field:name',
+-                '=',
+-                '"source"',
++                'source_key',
+               ],
+               [
+                 'TranslationSource_Translation_entity_id_01.language:name',
+diff --git a/schema/Core/Translation.entityType.php b/schema/Core/Translation.entityType.php
+index 3ee5e1a8e6..2817d6b90d 100644
+--- a/schema/Core/Translation.entityType.php
++++ b/schema/Core/Translation.entityType.php
+@@ -36,7 +36,8 @@ return [
+       'title' => ts('Translated Entity'),
+       'sql_type' => 'varchar(64)',
+       'input_type' => 'Select',
+-      'required' => TRUE,
++      'required' => FALSE,
++      'default' => NULL,
+       'description' => ts('Table where referenced item is stored'),
+       'add' => '5.39',
+       'pseudoconstant' => [
+@@ -47,7 +48,8 @@ return [
+       'title' => ts('Translated Field'),
+       'sql_type' => 'varchar(64)',
+       'input_type' => 'Select',
+-      'required' => TRUE,
++      'required' => FALSE,
++      'default' => NULL,
+       'description' => ts('Field where referenced item is stored'),
+       'add' => '5.39',
+       'pseudoconstant' => [
+@@ -58,7 +60,8 @@ return [
+       'title' => ts('Translated Entity ID'),
+       'sql_type' => 'int',
+       'input_type' => 'EntityRef',
+-      'required' => TRUE,
++      'required' => FALSE,
++      'default' => NULL,
+       'description' => ts('ID of the relevant entity.'),
+       'add' => '5.39',
+       'entity_reference' => [
+@@ -99,5 +102,18 @@ return [
+       'description' => ts('Translated string'),
+       'add' => '5.39',
+     ],
++    'source_key' => [
++      'title' => ts('Source Key'),
++      'input_type' => 'Text',
++      'sql_type' => 'char(22)',
++      'required' => TRUE,
++      'description' => ts('FIXME'),
++      'add' => '6.4.alpha1',
++      'entity_reference' => [
++        'dynamic_entity' => 'TranslationSource',
++        'key' => 'source_key',
++        'on_delete' => 'CASCADE',
++      ],
++    ],
+   ],
+ ];
+diff --git a/schema/Core/TranslationSource.entityType.php b/schema/Core/TranslationSource.entityType.php
+index a56be71528..26aec9b3f0 100644
+--- a/schema/Core/TranslationSource.entityType.php
++++ b/schema/Core/TranslationSource.entityType.php
+@@ -22,6 +22,47 @@ return [
+       'primary_key' => TRUE,
+       'auto_increment' => TRUE,
+     ],
++    'entity' => [
++      'title' => ts('Translated Entity'),
++      'sql_type' => 'varchar(64)',
++      'input_type' => 'Select',
++      'required' => TRUE,
++      'description' => ts('Table where referenced item is stored'),
++      'add' => '6.4.alpha1',
++      /*'pseudoconstant' => [
++        'callback' => ['CRM_Core_BAO_Translation', 'getEntityTables'],
++      ],*/
++    ],
++    'entity_field' => [
++      'title' => ts('Translated Field'),
++      'sql_type' => 'varchar(64)',
++      'input_type' => 'Select',
++      'required' => FALSE,
++      'description' => ts('Field where referenced item is stored'),
++      'add' => '6.4.alpha1',
++      'pseudoconstant' => [
++        'callback' => ['CRM_Core_BAO_Translation', 'getEntityFields'],
++      ],
++    ],
++    'entity_id' => [
++      'title' => ts('Translated Entity ID'),
++      'sql_type' => 'int',
++      'input_type' => 'EntityRef',
++      'required' => FALSE,
++      'description' => ts('ID of the relevant entity.'),
++      'add' => '6.4.alpha1',
++      'entity_reference' => [
++        'dynamic_entity' => 'entity_table',
++        'key' => 'id',
++      ],
++    ],
++    'context_key' => [
++      'title' => ts('Context Key'),
++      'sql_type' => 'char(22)',
++      'required' => TRUE,
++      'description' => ts('FIXME'),
++      'add' => '6.4.alpha1',
++    ],
+     'source' => [
+       'title' => ts('Source Text'),
+       'sql_type' => 'longtext',
+@@ -30,5 +71,13 @@ return [
+       'description' => ts('Source text for referencing translations'),
+       'add' => '6.4.alpha1',
+     ],
++    'source_key' => [
++      'title' => ts('Source Key'),
++      'sql_type' => 'char(22)',
++      'input_type' => 'Text',
++      'required' => TRUE,
++      'description' => ts('FIXME'),
++      'add' => '6.4.alpha1',
++    ],
+   ],
+ ];
